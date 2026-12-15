@@ -1,12 +1,18 @@
 -- maki-intercom: agent-to-agent messaging between maki sessions.
--- Every session listens on <state-dir>/intercom/<project>.sock.
+-- Every session listens on <socket-dir>/<name>.sock. MAKI_INTERCOM_DIR moves
+-- the directory and MAKI_INTERCOM_NAME overrides the name; the defaults are
+-- ~/.local/state/maki/intercom and the basename of the working directory.
 -- Incoming messages are injected as framed boxes so the agent and the user
 -- can tell them apart from typed input.
 --
--- The socket path is user-private: other local users can neither create the
--- directory nor connect to the sockets inside it.
+-- Under the home directory the socket path is user-private: other local users
+-- can neither create the directory nor connect to the sockets inside it. The
+-- /tmp/maki-intercom fallback is world-writable, so that guarantee does not
+-- hold there.
 
 local SOCKET_DIR_NAME = "intercom"
+local SOCKET_DIR_ENV = "MAKI_INTERCOM_DIR"
+local NAME_ENV = "MAKI_INTERCOM_NAME"
 local FALLBACK_SOCKET_DIR = "/tmp/maki-intercom"
 local MAX_BOX_WIDTH = 70   -- total terminal cells, borders included
 local MIN_BOX_INNER = 16   -- keep tiny messages from collapsing
@@ -25,18 +31,59 @@ end
 
 local function cwd_basename()
   local cwd = maki.uv.cwd()
+  -- uv.cwd() is nil when the working directory cannot be read, and
+  -- fs.basename() takes a string. peer_name() runs at module load, so an
+  -- unguarded call here would take the whole plugin down with it.
+  if type(cwd) ~= "string" or cwd == "" then return "unknown" end
   return maki.fs.basename(cwd) or "unknown"
 end
 
-local function socket_dir()
-  local home = maki.uv.os_homedir()
-  if home and home ~= "" then
-    return maki.fs.joinpath(home, ".local", "state", "maki", SOCKET_DIR_NAME)
-  end
-  return FALLBACK_SOCKET_DIR
+-- The name is also the socket file's base name, so it has to stay one path
+-- component: no separator, no traversal, nothing empty.
+local function valid_peer_name(name)
+  if type(name) ~= "string" or name == "" or name == "." or name == ".." then return false end
+  if name:find("[/\\]") or name:find("\0") then return false end
+  return true
 end
 
-local SOCKET_DIR = socket_dir()
+-- Returns the peer name and a short label for where it came from, the same
+-- pattern as socket_dir(). Sessions that would otherwise collide on their
+-- directory basename — two containers both starting in /work — set the env.
+local function peer_name()
+  local ok, override = pcall(maki.uv.os_getenv, NAME_ENV)
+  if ok and override ~= nil then
+    local name = tostring(override):match("^%s*(.-)%s*$")
+    if valid_peer_name(name) then
+      return name, "$" .. NAME_ENV
+    end
+    maki.log.warn("intercom: ignoring " .. NAME_ENV .. " '" .. tostring(override)
+      .. "': the peer name must be one non-empty path component")
+  end
+  return cwd_basename(), "cwd"
+end
+
+local PEER_NAME, PEER_NAME_SOURCE = peer_name()
+
+-- Returns the directory and a short label for where it came from, so /intercom
+-- can show which rule produced the path.
+local function socket_dir()
+  -- pcall: os_getenv raises when the plugin was not granted `env`. An unset
+  -- override must not be fatal, the default path is a fine fallback.
+  local ok, override = pcall(maki.uv.os_getenv, SOCKET_DIR_ENV)
+  if ok and type(override) == "string" and override ~= "" then
+    -- abspath expands ~/ and makes a relative value absolute against cwd.
+    return maki.fs.abspath(override), "$" .. SOCKET_DIR_ENV
+  end
+
+  local home = maki.uv.os_homedir()
+  if home and home ~= "" then
+    return maki.fs.joinpath(home, ".local", "state", "maki", SOCKET_DIR_NAME), "state dir"
+  end
+
+  return FALLBACK_SOCKET_DIR, "fallback"
+end
+
+local SOCKET_DIR, SOCKET_DIR_SOURCE = socket_dir()
 
 local function resolve_name(to)
   -- Accept a full path or a bare project directory name.
@@ -251,10 +298,22 @@ end
 -- ─── listener ─────────────────────────────────────────────────────────────
 
 local function start_listener()
-  maki.fs.mkdir(SOCKET_DIR, { parents = true })
+  local _, mkdir_err = maki.fs.mkdir(SOCKET_DIR, { parents = true })
+  if mkdir_err then
+    -- Typically a shared mount that is missing, read-only or owned by another uid.
+    maki.log.error("intercom: cannot create socket dir " .. SOCKET_DIR
+      .. " (" .. SOCKET_DIR_SOURCE .. "): " .. mkdir_err)
+    return
+  end
 
-  local name = cwd_basename()
+  local name = PEER_NAME
   local path = socket_path(name)
+
+  -- struct sockaddr_un holds ~107 bytes on Linux and ~103 on macOS.
+  if #path > 100 then
+    maki.log.warn("intercom: socket path is " .. #path
+      .. " bytes and may exceed the OS limit: " .. path)
+  end
 
   -- A reload leaves the old socket file behind; remove it before binding.
   maki.fs.rm(path, { force = true })
@@ -265,7 +324,8 @@ local function start_listener()
     return
   end
 
-  maki.log.info("intercom: listening on " .. path)
+  maki.log.info("intercom: listening on " .. path
+    .. " (name " .. PEER_NAME_SOURCE .. ", dir " .. SOCKET_DIR_SOURCE .. ")")
 
   while true do
     local conn, aerr = listener:accept()
@@ -297,7 +357,7 @@ maki.api.register_tool({
   description = [[Send a message to another maki agent session via Unix socket.
 
 Use this to coordinate with a worker or orchestrator in another project.
-The target is the project directory basename, e.g. "agent-gateway".
+The target is the peer's name: its project directory basename ("agent-gateway"), or the name it set with MAKI_INTERCOM_NAME.
 
 Message types:
 - "task": assign work to another session (default)
@@ -314,7 +374,7 @@ Keep progress notes short — the user watches both panes visually.]],
     properties = {
       to = {
         type = "string",
-        description = "Target: project basename (e.g. 'agent-gateway') or full path.",
+        description = "Target: peer name — project basename (e.g. 'agent-gateway'), a MAKI_INTERCOM_NAME override, or a full path.",
         required = true,
       },
       content = {
@@ -356,7 +416,7 @@ Keep progress notes short — the user watches both panes visually.]],
     end
 
     local msg = {
-      from = cwd_basename(),
+      from = PEER_NAME,
       to = target,
       type = msg_type,
       content = input.content,
@@ -413,11 +473,12 @@ maki.api.register_command({
   description = "Show intercom status: socket, peers, open tasks",
   nargs = "?",
   handler = function(_opts)
-    local name = cwd_basename()
+    -- Report the endpoint the listener actually bound, not a recomputation.
+    local name = PEER_NAME
     local path = socket_path(name)
     local lines = {
-      "intercom: " .. name,
-      "  socket: " .. path,
+      "intercom: " .. name .. "  (" .. PEER_NAME_SOURCE .. ")",
+      "  socket: " .. path .. "  (" .. SOCKET_DIR_SOURCE .. ")",
       "",
     }
 
@@ -481,5 +542,10 @@ Handle them as agent-to-agent communication:
 -- ─── start ────────────────────────────────────────────────────────────────
 
 maki.async.spawn(function()
-  start_listener()
+  -- Without pcall a raise here (missing permission, an maki older than the
+  -- socket API) surfaces only as maki's generic "spawned task failed" toast.
+  local ok, err = pcall(start_listener)
+  if not ok then
+    maki.log.error("intercom: listener stopped: " .. tostring(err))
+  end
 end)
